@@ -93,7 +93,7 @@ class ChallengeCreate(BaseModel):
     target_value: int = Field(..., gt=0)
     duration_days: int = Field(..., gt=0, le=365)
     age_groups: List[str] = Field(..., min_items=1)
-    difficulty_level: str = Field(..., regex="^(easy|medium|hard)$")
+    difficulty_level: str = Field(..., pattern="^(easy|medium|hard)$")
 
 class ChallengeResponse(BaseModel):
     challenge_id: str
