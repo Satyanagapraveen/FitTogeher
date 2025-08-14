@@ -71,8 +71,8 @@ class UserCreate(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=6)
     full_name: str = Field(..., min_length=2)
-    age_group: str = Field(..., regex="^(kids|youth|adults|seniors)$")
-    fitness_level: str = Field(..., regex="^(beginner|intermediate|advanced)$")
+    age_group: str = Field(..., pattern="^(kids|youth|adults|seniors)$")
+    fitness_level: str = Field(..., pattern="^(beginner|intermediate|advanced)$")
 
 class UserLogin(BaseModel):
     email: EmailStr
