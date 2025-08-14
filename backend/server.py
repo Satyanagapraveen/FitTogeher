@@ -12,6 +12,8 @@ from pymongo.errors import DuplicateKeyError
 import jwt
 from passlib.context import CryptContext
 import logging
+import asyncio
+import fal_client
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -34,6 +36,11 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 SECRET_KEY = os.getenv("JWT_SECRET_KEY", "your-secret-key-change-in-production")
 ALGORITHM = "HS256"
 
+# Configure FAL client
+FAL_KEY = os.getenv("FAL_KEY")
+if FAL_KEY:
+    os.environ["FAL_KEY"] = FAL_KEY
+
 # Database Configuration
 MONGO_URL = os.getenv("MONGO_URL", "mongodb://localhost:27017")
 DATABASE_NAME = "fittogether"
@@ -41,6 +48,65 @@ DATABASE_NAME = "fittogether"
 # MongoDB Client
 client = None
 database = None
+
+# Age-specific exercise guidelines based on NCBI recommendations
+EXERCISE_GUIDELINES = {
+    "kids": {
+        "age_range": "5-17",
+        "daily_minutes": 60,
+        "aerobic_frequency": "daily",
+        "strength_frequency": "3+ days/week",
+        "activities": [
+            "Active play", "Running games", "Swimming", "Dancing", 
+            "Playground activities", "Sports basics", "Bike riding", 
+            "Jump rope", "Climbing", "Martial arts basics"
+        ],
+        "intensity": "moderate to vigorous",
+        "bone_strengthening": "3+ days/week (jumping, running)",
+        "special_notes": "Focus on fun, variety, and skill development"
+    },
+    "youth": {
+        "age_range": "13-17", 
+        "daily_minutes": 60,
+        "aerobic_frequency": "daily",
+        "strength_frequency": "3+ days/week",
+        "activities": [
+            "Team sports", "Individual sports", "Gym workouts",
+            "Running/jogging", "Cycling", "Swimming laps",
+            "Dance classes", "Hiking", "Rock climbing", "Yoga"
+        ],
+        "intensity": "moderate to vigorous",
+        "bone_strengthening": "3+ days/week",
+        "special_notes": "Build lifelong fitness habits and social connections"
+    },
+    "adults": {
+        "age_range": "18-64",
+        "weekly_aerobic": "150-300 minutes moderate OR 75-150 minutes vigorous",
+        "strength_frequency": "2+ days/week (major muscle groups)",
+        "activities": [
+            "Brisk walking", "Running", "Cycling", "Swimming",
+            "Weight training", "Resistance exercises", "HIIT",
+            "Group fitness classes", "Yoga", "Pilates"
+        ],
+        "intensity": "moderate to vigorous",
+        "flexibility": "2-3 days/week",
+        "special_notes": "Reduce chronic disease risk, improve mental health"
+    },
+    "seniors": {
+        "age_range": "65+",
+        "weekly_aerobic": "150-300 minutes moderate OR 75-150 minutes vigorous",
+        "strength_frequency": "2+ days/week",
+        "balance_frequency": "3+ days/week",
+        "activities": [
+            "Walking", "Water aerobics", "Chair exercises", "Tai Chi",
+            "Light weight training", "Balance exercises", "Stretching",
+            "Gardening", "Dancing", "Gentle yoga"
+        ],
+        "intensity": "adjusted to individual ability",
+        "fall_prevention": "Balance and functional training 3+ days/week",
+        "special_notes": "Maintain independence, prevent falls, social engagement"
+    }
+}
 
 @app.on_event("startup")
 async def startup_db_client():
@@ -106,6 +172,7 @@ class ChallengeResponse(BaseModel):
     difficulty_level: str
     created_at: datetime
     participants_count: int = 0
+    is_joined: bool = False
 
 class ProgressLog(BaseModel):
     challenge_id: str
@@ -130,6 +197,11 @@ class HealthWarning(BaseModel):
     severity: str
     age_specific_risks: List[str]
     created_at: datetime
+    warning_image_url: Optional[str] = None
+
+class ImageGenerationRequest(BaseModel):
+    prompt: str
+    style: Optional[str] = "medical illustration"
 
 # Utility Functions
 def hash_password(password: str) -> str:
@@ -162,6 +234,55 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
         return user
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Invalid authentication credentials")
+
+async def generate_health_warning_image(age_group: str, warning_type: str, severity: str) -> Optional[str]:
+    """Generate health warning image using FAL.ai"""
+    if not FAL_KEY:
+        logger.warning("FAL_KEY not configured, skipping image generation")
+        return None
+    
+    try:
+        # Create age-appropriate, educational prompt
+        prompts = {
+            "kids": {
+                "low": "Colorful, friendly illustration showing a child looking tired at school, educational style, not scary, motivational poster style",
+                "medium": "Child-friendly medical illustration showing importance of exercise for growing bodies, cartoon style, educational poster",
+                "high": "Educational illustration for children about healthy habits vs unhealthy habits, bright colors, encouraging tone"
+            },
+            "youth": {
+                "low": "Modern illustration of teenager looking stressed with books, clean medical illustration style, motivational",
+                "medium": "Educational infographic showing youth fitness benefits, modern design, inspiring and positive",
+                "high": "Professional health poster about youth fitness importance, clean design, motivational message"
+            },
+            "adults": {
+                "low": "Professional medical illustration showing office worker with back pain, clean style, educational",
+                "medium": "Healthcare infographic about adult fitness and chronic disease prevention, professional medical style",
+                "high": "Medical illustration showing cardiovascular health risks, professional healthcare poster style"
+            },
+            "seniors": {
+                "low": "Gentle medical illustration showing senior with mobility concerns, respectful and encouraging tone",
+                "medium": "Healthcare illustration about senior fitness and independence, positive and dignified style",
+                "high": "Professional medical poster about healthy aging and activity, respectful medical illustration"
+            }
+        }
+        
+        prompt = prompts.get(age_group, prompts["adults"]).get(severity, prompts["adults"]["low"])
+        
+        handler = await fal_client.submit_async(
+            "fal-ai/flux/dev",
+            arguments={"prompt": prompt}
+        )
+        
+        result = await handler.get()
+        
+        if result and "images" in result and len(result["images"]) > 0:
+            return result["images"][0]["url"]
+        
+        return None
+        
+    except Exception as e:
+        logger.error(f"Image generation failed: {e}")
+        return None
 
 def generate_health_warnings(age_group: str, missed_days: int, goal_type: str) -> Dict[str, Any]:
     """Generate age-specific health warnings for missed fitness activities"""
@@ -319,6 +440,18 @@ async def get_current_user_info(current_user=Depends(get_current_user)):
         created_at=current_user["created_at"]
     )
 
+@app.get("/api/exercise-guidelines/{age_group}")
+async def get_exercise_guidelines(age_group: str):
+    """Get age-specific exercise guidelines based on NCBI recommendations"""
+    if age_group not in EXERCISE_GUIDELINES:
+        raise HTTPException(status_code=404, detail="Age group not found")
+    
+    return {
+        "age_group": age_group,
+        "guidelines": EXERCISE_GUIDELINES[age_group],
+        "source": "National Center for Biotechnology Information (NCBI) and WHO recommendations"
+    }
+
 @app.post("/api/challenges", response_model=ChallengeResponse)
 async def create_challenge(challenge: ChallengeCreate, current_user=Depends(get_current_user)):
     try:
@@ -350,7 +483,8 @@ async def create_challenge(challenge: ChallengeCreate, current_user=Depends(get_
             age_groups=challenge.age_groups,
             difficulty_level=challenge.difficulty_level,
             created_at=challenge_doc["created_at"],
-            participants_count=0
+            participants_count=0,
+            is_joined=False
         )
         
     except Exception as e:
@@ -358,7 +492,7 @@ async def create_challenge(challenge: ChallengeCreate, current_user=Depends(get_
         raise HTTPException(status_code=500, detail="Failed to create challenge")
 
 @app.get("/api/challenges", response_model=List[ChallengeResponse])
-async def get_challenges(age_group: Optional[str] = None, difficulty: Optional[str] = None):
+async def get_challenges(age_group: Optional[str] = None, difficulty: Optional[str] = None, current_user=Depends(get_current_user)):
     try:
         filter_query = {}
         
@@ -373,6 +507,7 @@ async def get_challenges(age_group: Optional[str] = None, difficulty: Optional[s
         result = []
         for challenge in challenges:
             participants_count = len(challenge.get("participants", []))
+            is_joined = current_user["user_id"] in challenge.get("participants", [])
             
             result.append(ChallengeResponse(
                 challenge_id=challenge["challenge_id"],
@@ -384,7 +519,8 @@ async def get_challenges(age_group: Optional[str] = None, difficulty: Optional[s
                 age_groups=challenge["age_groups"],
                 difficulty_level=challenge["difficulty_level"],
                 created_at=challenge["created_at"],
-                participants_count=participants_count
+                participants_count=participants_count,
+                is_joined=is_joined
             ))
         
         return result
@@ -581,6 +717,13 @@ async def check_health_warnings(current_user=Depends(get_current_user)):
                     challenge["goal_type"]
                 )
                 
+                # Generate warning image
+                warning_image_url = await generate_health_warning_image(
+                    current_user["age_group"],
+                    warning_data["warning_type"],
+                    warning_data["severity"]
+                )
+                
                 warning_doc = {
                     "warning_id": str(uuid.uuid4()),
                     "user_id": current_user["user_id"],
@@ -589,7 +732,8 @@ async def check_health_warnings(current_user=Depends(get_current_user)):
                     "message": warning_data["message"],
                     "severity": warning_data["severity"],
                     "age_specific_risks": warning_data["age_specific_risks"],
-                    "created_at": datetime.utcnow()
+                    "created_at": datetime.utcnow(),
+                    "warning_image_url": warning_image_url
                 }
                 
                 warnings.append(HealthWarning(**warning_doc))
@@ -628,7 +772,8 @@ async def get_my_challenges(current_user=Depends(get_current_user)):
                 age_groups=challenge["age_groups"],
                 difficulty_level=challenge["difficulty_level"],
                 created_at=challenge["created_at"],
-                participants_count=participants_count
+                participants_count=participants_count,
+                is_joined=True
             ))
         
         return result
@@ -636,6 +781,78 @@ async def get_my_challenges(current_user=Depends(get_current_user)):
     except Exception as e:
         logger.error(f"Get my challenges error: {e}")
         raise HTTPException(status_code=500, detail="Failed to fetch user challenges")
+
+@app.post("/api/generate-image", response_model=Dict[str, str])
+async def generate_image(request: ImageGenerationRequest):
+    """Generate custom images using FAL.ai"""
+    if not FAL_KEY:
+        raise HTTPException(status_code=500, detail="Image generation not configured")
+    
+    try:
+        handler = await fal_client.submit_async(
+            "fal-ai/flux/dev",
+            arguments={"prompt": request.prompt}
+        )
+        
+        result = await handler.get()
+        
+        if result and "images" in result and len(result["images"]) > 0:
+            return {"image_url": result["images"][0]["url"], "status": "success"}
+        else:
+            raise HTTPException(status_code=500, detail="Image generation failed")
+        
+    except Exception as e:
+        logger.error(f"Image generation error: {e}")
+        raise HTTPException(status_code=500, detail="Image generation failed")
+
+@app.get("/api/dashboard/{user_id}")
+async def get_user_dashboard(current_user=Depends(get_current_user)):
+    """Get comprehensive user dashboard data"""
+    try:
+        user_id = current_user["user_id"]
+        
+        # Get user's challenges
+        user_progress = await database.progress.find({"user_id": user_id}).to_list(100)
+        challenge_ids = [p["challenge_id"] for p in user_progress]
+        
+        challenges = await database.challenges.find({
+            "challenge_id": {"$in": challenge_ids}
+        }).to_list(100)
+        
+        # Get recent progress logs
+        recent_progress_logs = await database.daily_progress.find({
+            "user_id": user_id
+        }).sort("date", -1).limit(10).to_list(10)
+        
+        # Calculate stats
+        total_challenges = len(challenges)
+        completed_challenges = len([p for p in user_progress if p["completion_percentage"] >= 100])
+        active_challenges = total_challenges - completed_challenges
+        
+        # Get exercise guidelines for user's age group
+        guidelines = EXERCISE_GUIDELINES.get(current_user["age_group"], {})
+        
+        return {
+            "user": {
+                "user_id": user_id,
+                "full_name": current_user["full_name"],
+                "age_group": current_user["age_group"],
+                "fitness_level": current_user["fitness_level"]
+            },
+            "stats": {
+                "total_challenges": total_challenges,
+                "active_challenges": active_challenges,
+                "completed_challenges": completed_challenges,
+                "completion_rate": (completed_challenges / total_challenges * 100) if total_challenges > 0 else 0
+            },
+            "challenges": challenges,
+            "recent_progress": recent_progress_logs,
+            "exercise_guidelines": guidelines
+        }
+        
+    except Exception as e:
+        logger.error(f"Dashboard error: {e}")
+        raise HTTPException(status_code=500, detail="Failed to fetch dashboard data")
 
 if __name__ == "__main__":
     import uvicorn
