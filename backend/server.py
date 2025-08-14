@@ -89,7 +89,7 @@ class UserResponse(BaseModel):
 class ChallengeCreate(BaseModel):
     name: str = Field(..., min_length=3)
     description: str
-    goal_type: str = Field(..., regex="^(steps|workouts|hydration|sleep|cycling|yoga|strength)$")
+    goal_type: str = Field(..., pattern="^(steps|workouts|hydration|sleep|cycling|yoga|strength)$")
     target_value: int = Field(..., gt=0)
     duration_days: int = Field(..., gt=0, le=365)
     age_groups: List[str] = Field(..., min_items=1)
