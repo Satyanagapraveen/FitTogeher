@@ -6,7 +6,6 @@ from typing import Optional, List, Dict, Any
 from datetime import datetime, timedelta
 import os
 import uuid
-import hashlib
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.errors import DuplicateKeyError
 import jwt
@@ -24,7 +23,7 @@ app = FastAPI(title="FitTogether API", version="1.0.0")
 # CORS Configuration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # In production, replace with specific origins
+    allow_origins=["http://localhost:3000", "http://localhost:3001", "http://127.0.0.1:3000"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -43,87 +42,38 @@ if FAL_KEY:
 
 # Database Configuration
 MONGO_URL = os.getenv("MONGO_URL", "mongodb://localhost:27017")
-DATABASE_NAME = "fittogether"
+DATABASE_NAME = os.getenv("DB_NAME", "fittogether")
 
-# MongoDB Client
-client = None
-database = None
+# Initialize MongoDB client with connection pooling
+client = AsyncIOMotorClient(
+    MONGO_URL,
+    maxPoolSize=100,
+    minPoolSize=10,
+    connectTimeoutMS=30000,
+    socketTimeoutMS=30000
+)
+database = client[DATABASE_NAME]
 
-# Age-specific exercise guidelines based on NCBI recommendations
-EXERCISE_GUIDELINES = {
-    "kids": {
-        "age_range": "5-17",
-        "daily_minutes": 60,
-        "aerobic_frequency": "daily",
-        "strength_frequency": "3+ days/week",
-        "activities": [
-            "Active play", "Running games", "Swimming", "Dancing", 
-            "Playground activities", "Sports basics", "Bike riding", 
-            "Jump rope", "Climbing", "Martial arts basics"
-        ],
-        "intensity": "moderate to vigorous",
-        "bone_strengthening": "3+ days/week (jumping, running)",
-        "special_notes": "Focus on fun, variety, and skill development"
-    },
-    "youth": {
-        "age_range": "13-17", 
-        "daily_minutes": 60,
-        "aerobic_frequency": "daily",
-        "strength_frequency": "3+ days/week",
-        "activities": [
-            "Team sports", "Individual sports", "Gym workouts",
-            "Running/jogging", "Cycling", "Swimming laps",
-            "Dance classes", "Hiking", "Rock climbing", "Yoga"
-        ],
-        "intensity": "moderate to vigorous",
-        "bone_strengthening": "3+ days/week",
-        "special_notes": "Build lifelong fitness habits and social connections"
-    },
-    "adults": {
-        "age_range": "18-64",
-        "weekly_aerobic": "150-300 minutes moderate OR 75-150 minutes vigorous",
-        "strength_frequency": "2+ days/week (major muscle groups)",
-        "activities": [
-            "Brisk walking", "Running", "Cycling", "Swimming",
-            "Weight training", "Resistance exercises", "HIIT",
-            "Group fitness classes", "Yoga", "Pilates"
-        ],
-        "intensity": "moderate to vigorous",
-        "flexibility": "2-3 days/week",
-        "special_notes": "Reduce chronic disease risk, improve mental health"
-    },
-    "seniors": {
-        "age_range": "65+",
-        "weekly_aerobic": "150-300 minutes moderate OR 75-150 minutes vigorous",
-        "strength_frequency": "2+ days/week",
-        "balance_frequency": "3+ days/week",
-        "activities": [
-            "Walking", "Water aerobics", "Chair exercises", "Tai Chi",
-            "Light weight training", "Balance exercises", "Stretching",
-            "Gardening", "Dancing", "Gentle yoga"
-        ],
-        "intensity": "adjusted to individual ability",
-        "fall_prevention": "Balance and functional training 3+ days/week",
-        "special_notes": "Maintain independence, prevent falls, social engagement"
-    }
-}
-
+# Update the startup event
 @app.on_event("startup")
 async def startup_db_client():
-    global client, database
     try:
-        client = AsyncIOMotorClient(MONGO_URL)
-        database = client[DATABASE_NAME]
+        # Test connection
+        await client.admin.command('ping')
         
         # Create indexes
-        await database.users.create_index("email", unique=True)
-        await database.users.create_index("user_id", unique=True)
-        await database.challenges.create_index("challenge_id", unique=True)
-        await database.progress.create_index([("user_id", 1), ("challenge_id", 1), ("date", 1)])
+        await database.users.create_index([("email", 1)], unique=True)
+        await database.progress.create_index([("user_id", 1), ("challenge_id", 1)])
+        await database.daily_progress.create_index([
+            ("user_id", 1), 
+            ("challenge_id", 1), 
+            ("date", 1)
+        ])
         
-        logger.info("Connected to MongoDB and created indexes")
+        logger.info("Successfully connected to MongoDB and verified indexes")
     except Exception as e:
-        logger.error(f"Failed to connect to MongoDB: {e}")
+        logger.error(f"Database startup error: {e}")
+        raise
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
@@ -131,6 +81,15 @@ async def shutdown_db_client():
     if client:
         client.close()
         logger.info("Disconnected from MongoDB")
+
+# Exception handler
+@app.exception_handler(Exception)
+async def general_exception_handler(request, exc):
+    logger.error(f"Unhandled exception: {str(exc)}", exc_info=True)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error"}
+    )
 
 # Pydantic Models
 class UserCreate(BaseModel):
@@ -203,6 +162,57 @@ class ImageGenerationRequest(BaseModel):
     prompt: str
     style: Optional[str] = "medical illustration"
 
+# Age-specific exercise guidelines (based on NCBI and WHO recommendations)
+EXERCISE_GUIDELINES = {
+    "kids": {
+        "age_range": "5-12 years",
+        "daily_minutes": "At least 60 minutes of moderate to vigorous physical activity daily",
+        "activities": [
+            "Active play (running, jumping, climbing)",
+            "Sports (soccer, basketball, swimming)",
+            "Dance and movement games",
+            "Bike riding and playground activities"
+        ],
+        "strength_frequency": "Muscle-strengthening activities 3 days per week",
+        "balance_frequency": "Encourage activities that develop coordination"
+    },
+    "youth": {
+        "age_range": "13-17 years",
+        "daily_minutes": "At least 60 minutes of moderate to vigorous physical activity daily",
+        "activities": [
+            "Team sports (basketball, soccer, volleyball)",
+            "Running, cycling, or swimming",
+            "Strength training with bodyweight or light weights",
+            "Yoga or martial arts"
+        ],
+        "strength_frequency": "Muscle-strengthening activities 3 days per week",
+        "balance_frequency": "Sports and activities that improve coordination"
+    },
+    "adults": {
+        "age_range": "18-64 years",
+        "weekly_aerobic": "150-300 minutes moderate or 75-150 minutes vigorous activity",
+        "activities": [
+            "Brisk walking, jogging, or cycling",
+            "Swimming or water aerobics",
+            "Strength training with weights or resistance bands",
+            "Yoga or Pilates for flexibility"
+        ],
+        "strength_frequency": "Muscle-strengthening activities 2+ days per week"
+    },
+    "seniors": {
+        "age_range": "65+ years",
+        "weekly_aerobic": "150 minutes moderate activity or as able",
+        "activities": [
+            "Walking, water aerobics, or dancing",
+            "Chair yoga or tai chi",
+            "Light strength training with bands or weights",
+            "Balance exercises (standing on one foot, heel-to-toe walk)"
+        ],
+        "strength_frequency": "Muscle-strengthening activities 2+ days per week",
+        "balance_frequency": "Balance activities 3+ days per week"
+    }
+}
+
 # Utility Functions
 def hash_password(password: str) -> str:
     return pwd_context.hash(password)
@@ -242,7 +252,6 @@ async def generate_health_warning_image(age_group: str, warning_type: str, sever
         return None
     
     try:
-        # Create age-appropriate, educational prompt
         prompts = {
             "kids": {
                 "low": "Colorful, friendly illustration showing a child looking tired at school, educational style, not scary, motivational poster style",
@@ -378,20 +387,54 @@ def generate_health_warnings(age_group: str, missed_days: int, goal_type: str) -
     }
 
 # API Endpoints
+@app.get("/")
+async def root():
+    return {"message": "FitTogether API is running. See /docs"}
 
 @app.get("/api/health")
 async def health_check():
     return {"status": "healthy", "timestamp": datetime.utcnow()}
 
-@app.post("/api/auth/register", response_model=Dict[str, str])
+@app.post("/api/auth/register")
 async def register_user(user: UserCreate):
     try:
-        user_id = str(uuid.uuid4())
-        hashed_password = hash_password(user.password)
+        # Check if email already exists
+        existing_user = await database.users.find_one({"email": user.email.lower()})
+        if existing_user:
+            raise HTTPException(
+                status_code=400,
+                detail="Email already registered"
+            )
+            
+        if user.fitness_level not in ["beginner", "intermediate", "advanced"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid fitness level. Must be one of: beginner, intermediate, advanced"
+            )
+
+        # Check if email already exists
+        existing_user = await database.users.find_one({"email": user.email.lower()})
+        if existing_user:
+            raise HTTPException(
+                status_code=400,
+                detail="Email already registered"
+            )
+
+        # Hash the password
+        try:
+            hashed_password = pwd_context.hash(user.password)
+        except Exception as e:
+            logger.error(f"Password hashing failed: {str(e)}")
+            raise HTTPException(
+                status_code=500,
+                detail="Password hashing failed. Please try again."
+            )
         
+        
+        # Create user document
         user_doc = {
-            "user_id": user_id,
-            "email": user.email.lower(),
+            "user_id": str(uuid.uuid4()),
+            "email": user.email.lower(),  # Store email in lowercase
             "password": hashed_password,
             "full_name": user.full_name,
             "age_group": user.age_group,
@@ -399,17 +442,26 @@ async def register_user(user: UserCreate):
             "created_at": datetime.utcnow()
         }
         
-        await database.users.insert_one(user_doc)
-        
-        access_token = create_access_token(data={"sub": user_id})
-        
-        return {"access_token": access_token, "token_type": "bearer", "user_id": user_id}
-        
-    except DuplicateKeyError:
-        raise HTTPException(status_code=400, detail="Email already registered")
+        # Insert into database
+        try:
+            await database.users.insert_one(user_doc)
+        except DuplicateKeyError:
+            raise HTTPException(
+                status_code=400,
+                detail="Email already registered"
+            )
+    
+        # Generate token
+        access_token = create_access_token({"sub": user_doc["user_id"]})
+    
+        return {
+            "access_token": access_token,
+            "token_type": "bearer",
+            "user_id": user_doc["user_id"]
+        }
     except Exception as e:
-        logger.error(f"Registration error: {e}")
-        raise HTTPException(status_code=500, detail="Registration failed")
+        logger.error(f"Registration error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to register user")
 
 @app.post("/api/auth/login", response_model=Dict[str, str])
 async def login_user(user: UserLogin):
@@ -421,12 +473,16 @@ async def login_user(user: UserLogin):
         
         access_token = create_access_token(data={"sub": db_user["user_id"]})
         
-        return {"access_token": access_token, "token_type": "bearer", "user_id": db_user["user_id"]}
+        return {
+            "access_token": access_token,
+            "token_type": "bearer",
+            "user_id": db_user["user_id"]
+        }
         
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Login error: {e}")
+        logger.error(f"Login error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Login failed")
 
 @app.get("/api/auth/me", response_model=UserResponse)
@@ -488,7 +544,7 @@ async def create_challenge(challenge: ChallengeCreate, current_user=Depends(get_
         )
         
     except Exception as e:
-        logger.error(f"Challenge creation error: {e}")
+        logger.error(f"Challenge creation error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to create challenge")
 
 @app.get("/api/challenges", response_model=List[ChallengeResponse])
@@ -526,7 +582,7 @@ async def get_challenges(age_group: Optional[str] = None, difficulty: Optional[s
         return result
         
     except Exception as e:
-        logger.error(f"Get challenges error: {e}")
+        logger.error(f"Get challenges error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to fetch challenges")
 
 @app.post("/api/challenges/{challenge_id}/join")
@@ -534,9 +590,106 @@ async def join_challenge(challenge_id: str, current_user=Depends(get_current_use
     try:
         challenge = await database.challenges.find_one({"challenge_id": challenge_id})
         
+        # If challenge not found, check if it's a static challenge and create it
         if not challenge:
-            raise HTTPException(status_code=404, detail="Challenge not found")
-        
+            # Static challenge definitions (should match your frontend)
+            static_challenges = {
+                "kids-1": {
+                    "name": "Jump Rope Jam",
+                    "description": "Jump rope for 10 minutes every day for a week.",
+                    "goal_type": "minutes",
+                    "target_value": 10,
+                    "duration_days": 7,
+                    "age_groups": ["kids"],
+                    "difficulty_level": "easy",
+                },
+                "kids-2": {
+                    "name": "Playground Explorer",
+                    "description": "Try 3 new playground activities this week.",
+                    "goal_type": "activities",
+                    "target_value": 3,
+                    "duration_days": 7,
+                    "age_groups": ["kids"],
+                    "difficulty_level": "easy",
+                },
+                "youth-1": {
+                    "name": "Teen HIIT Sprint",
+                    "description": "Complete a 15-minute HIIT workout 3 times this week.",
+                    "goal_type": "workouts",
+                    "target_value": 3,
+                    "duration_days": 7,
+                    "age_groups": ["youth"],
+                    "difficulty_level": "medium",
+                },
+                "youth-2": {
+                    "name": "Steps to Success",
+                    "description": "Walk 8,000 steps daily for 10 days.",
+                    "goal_type": "steps",
+                    "target_value": 8000,
+                    "duration_days": 10,
+                    "age_groups": ["youth"],
+                    "difficulty_level": "medium",
+                },
+                "adults-1": {
+                    "name": "Morning Run Streak",
+                    "description": "Run or jog every morning for 2 weeks.",
+                    "goal_type": "workouts",
+                    "target_value": 14,
+                    "duration_days": 14,
+                    "age_groups": ["adults"],
+                    "difficulty_level": "medium",
+                },
+                "adults-2": {
+                    "name": "Strength Builder",
+                    "description": "Complete 5 strength training sessions in 10 days.",
+                    "goal_type": "workouts",
+                    "target_value": 5,
+                    "duration_days": 10,
+                    "age_groups": ["adults"],
+                    "difficulty_level": "hard",
+                },
+                "seniors-1": {
+                    "name": "Gentle Yoga Week",
+                    "description": "Do 20 minutes of chair yoga daily for a week.",
+                    "goal_type": "minutes",
+                    "target_value": 20,
+                    "duration_days": 7,
+                    "age_groups": ["seniors"],
+                    "difficulty_level": "easy",
+                },
+                "seniors-2": {
+                    "name": "Walking Group",
+                    "description": "Join a group walk 3 times this week.",
+                    "goal_type": "workouts",
+                    "target_value": 3,
+                    "duration_days": 7,
+                    "age_groups": ["seniors"],
+                    "difficulty_level": "easy",
+                }
+            }
+            
+            # Check if it's a static challenge
+            static = static_challenges.get(challenge_id)
+            if static:
+                # Create the challenge in the database
+                challenge_doc = {
+                    "challenge_id": challenge_id,
+                    "name": static["name"],
+                    "description": static["description"],
+                    "goal_type": static["goal_type"],
+                    "target_value": static["target_value"],
+                    "duration_days": static["duration_days"],
+                    "age_groups": static["age_groups"],
+                    "difficulty_level": static["difficulty_level"],
+                    "created_by": "system",
+                    "created_at": datetime.utcnow(),
+                    "participants": []
+                }
+                await database.challenges.insert_one(challenge_doc)
+                challenge = challenge_doc
+            else:
+                raise HTTPException(status_code=404, detail="Challenge not found")
+
         # Check if user's age group matches challenge requirements
         if current_user["age_group"] not in challenge["age_groups"]:
             raise HTTPException(status_code=400, detail="This challenge is not suitable for your age group")
@@ -568,75 +721,124 @@ async def join_challenge(challenge_id: str, current_user=Depends(get_current_use
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Join challenge error: {e}")
+        logger.error(f"Join challenge error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to join challenge")
-
-@app.post("/api/progress", response_model=ProgressResponse)
-async def log_progress(progress: ProgressLog, current_user=Depends(get_current_user)):
+@app.get("/api/dashboard/{user_id}")
+async def get_user_dashboard(user_id: str):
     try:
-        # Verify user is part of the challenge
-        challenge = await database.challenges.find_one({"challenge_id": progress.challenge_id})
+        # Get user's challenges
+        user_progress = await database.progress.find({"user_id": user_id}).to_list(100)
+        challenge_ids = [p["challenge_id"] for p in user_progress]
         
-        if not challenge:
-            raise HTTPException(status_code=404, detail="Challenge not found")
+        challenges = await database.challenges.find({
+            "challenge_id": {"$in": challenge_ids}
+        }).to_list(100)
         
-        if current_user["user_id"] not in challenge.get("participants", []):
-            raise HTTPException(status_code=400, detail="You are not enrolled in this challenge")
+        # Calculate stats
+        total_challenges = len(challenges)
+        completed_challenges = len([p for p in user_progress if p.get("completion_percentage", 0) >= 100])
         
-        # Get existing progress
-        existing_progress = await database.progress.find_one({
-            "user_id": current_user["user_id"],
-            "challenge_id": progress.challenge_id
-        })
-        
-        if not existing_progress:
-            raise HTTPException(status_code=404, detail="Progress record not found")
-        
-        # Calculate new total progress and completion percentage
-        new_total = existing_progress["total_progress"] + progress.value
-        completion_percentage = min((new_total / challenge["target_value"]) * 100, 100)
-        
-        # Create daily progress log
-        daily_progress_doc = {
-            "progress_id": str(uuid.uuid4()),
-            "user_id": current_user["user_id"],
-            "challenge_id": progress.challenge_id,
-            "date": datetime.utcnow(),
-            "value": progress.value,
-            "notes": progress.notes,
-            "completion_percentage": completion_percentage
+        return {
+            "stats": {
+                "total_challenges": total_challenges,
+                "active_challenges": total_challenges - completed_challenges,
+                "completed_challenges": completed_challenges,
+                "completion_rate": (completed_challenges / total_challenges * 100) if total_challenges > 0 else 0
+            },
+            "exercise_guidelines": EXERCISE_GUIDELINES
         }
         
-        # Update total progress
-        await database.progress.update_one(
-            {"user_id": current_user["user_id"], "challenge_id": progress.challenge_id},
-            {
-                "$set": {
-                    "total_progress": new_total,
-                    "completion_percentage": completion_percentage,
-                    "last_updated": datetime.utcnow()
-                }
-            }
-        )
-        
-        # Insert daily progress log
-        await database.daily_progress.insert_one(daily_progress_doc)
-        
-        return ProgressResponse(
-            progress_id=daily_progress_doc["progress_id"],
-            user_id=current_user["user_id"],
-            challenge_id=progress.challenge_id,
-            date=daily_progress_doc["date"],
-            value=progress.value,
-            notes=progress.notes,
-            completion_percentage=completion_percentage
-        )
-        
-    except HTTPException:
-        raise
     except Exception as e:
-        logger.error(f"Log progress error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to log progress")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/progress")
+async def log_progress(data: dict, current_user=Depends(get_current_user)):
+    """
+    Log progress for a challenge.
+    Expects: { challenge_id: str, value: float, notes: str (optional) }
+    """
+    challenge_id = data.get("challenge_id")
+    value = data.get("value")
+    notes = data.get("notes", "")
+    
+    if not challenge_id or value is None:
+        raise HTTPException(status_code=400, detail="Missing challenge_id or value")
+    
+    # Check challenge exists
+    challenge = await database.challenges.find_one({"challenge_id": challenge_id})
+    if not challenge:
+        # For static challenges, handle them differently
+        if (challenge_id.startswith("kids-") or 
+            challenge_id.startswith("youth-") or 
+            challenge_id.startswith("adults-") or 
+            challenge_id.startswith("seniors-")):
+            raise HTTPException(status_code=400, detail="Please join this challenge first")
+        else:
+            raise HTTPException(status_code=404, detail="Challenge not found")
+    
+    # Check if user is part of the challenge
+    if current_user["user_id"] not in challenge.get("participants", []):
+        raise HTTPException(status_code=400, detail="You are not enrolled in this challenge")
+    
+    # Get existing progress
+    existing_progress = await database.progress.find_one({
+        "user_id": current_user["user_id"],
+        "challenge_id": challenge_id
+    })
+    
+    if not existing_progress:
+        # Create initial progress record if not exists
+        existing_progress = {
+            "progress_id": str(uuid.uuid4()),
+            "user_id": current_user["user_id"],
+            "challenge_id": challenge_id,
+            "joined_date": datetime.utcnow(),
+            "total_progress": 0,
+            "completion_percentage": 0
+        }
+        await database.progress.insert_one(existing_progress)
+    
+    # Calculate new total progress and completion percentage
+    new_total = existing_progress.get("total_progress", 0) + value
+    completion_percentage = min((new_total / challenge["target_value"]) * 100, 100)
+    
+    # Create daily progress log
+    daily_progress_doc = {
+        "progress_id": str(uuid.uuid4()),
+        "user_id": current_user["user_id"],
+        "challenge_id": challenge_id,
+        "date": datetime.utcnow(),
+        "value": value,
+        "notes": notes,
+        "completion_percentage": completion_percentage
+    }
+    
+    # Update total progress
+    await database.progress.update_one(
+        {"user_id": current_user["user_id"], "challenge_id": challenge_id},
+        {
+            "$set": {
+                "total_progress": new_total,
+                "completion_percentage": completion_percentage,
+                "last_updated": datetime.utcnow()
+            }
+        },
+        upsert=True
+    )
+    
+    # Insert daily progress log
+    await database.daily_progress.insert_one(daily_progress_doc)
+    
+    return {
+        "progress_id": daily_progress_doc["progress_id"],
+        "user_id": current_user["user_id"],
+        "challenge_id": challenge_id,
+        "date": daily_progress_doc["date"],
+        "value": value,
+        "notes": notes,
+        "completion_percentage": completion_percentage
+    }
 
 @app.get("/api/progress/{challenge_id}", response_model=List[ProgressResponse])
 async def get_user_progress(challenge_id: str, current_user=Depends(get_current_user)):
@@ -661,8 +863,30 @@ async def get_user_progress(challenge_id: str, current_user=Depends(get_current_
         return result
         
     except Exception as e:
-        logger.error(f"Get progress error: {e}")
+        logger.error(f"Get progress error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to fetch progress")
+
+@app.get("/api/progress/my")
+async def get_my_progress(current_user=Depends(get_current_user)):
+    """Get all progress logs for the current user"""
+    try:
+        # Get all progress entries for this user
+        progress_entries = await database.progress.find({
+            "user_id": current_user["user_id"]
+        }).to_list(100)
+        
+        # Get all daily progress logs
+        daily_logs = await database.daily_progress.find({
+            "user_id": current_user["user_id"]
+        }).sort("date", -1).to_list(1000)
+        
+        return {
+            "summary": progress_entries,
+            "logs": daily_logs
+        }
+    except Exception as e:
+        logger.error(f"Get progress error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to fetch progress data")
 
 @app.get("/api/leaderboard/{challenge_id}")
 async def get_leaderboard(challenge_id: str):
@@ -687,29 +911,33 @@ async def get_leaderboard(challenge_id: str):
         return {"leaderboard": result, "challenge_id": challenge_id}
         
     except Exception as e:
-        logger.error(f"Get leaderboard error: {e}")
+        logger.error(f"Get leaderboard error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to fetch leaderboard")
 
 @app.post("/api/warnings/check", response_model=List[HealthWarning])
 async def check_health_warnings(current_user=Depends(get_current_user)):
     try:
         # Get user's active challenges
-        user_challenges = await database.progress.find({
+        user_progress = await database.progress.find({
             "user_id": current_user["user_id"]
         }).to_list(100)
         
         warnings = []
         
-        for progress in user_challenges:
+        for progress in user_progress:
             challenge = await database.challenges.find_one({"challenge_id": progress["challenge_id"]})
             
             if not challenge:
                 continue
             
-            # Check for missed days (simplified logic)
+            # Check for missed days
             last_updated = progress.get("last_updated", progress.get("joined_date"))
             days_since_update = (datetime.utcnow() - last_updated).days
             
+            # Get completion percentage
+            completion_percentage = progress.get("completion_percentage", 0)
+            
+            # Generate warnings based on progress and missed days
             if days_since_update > 1:  # User hasn't logged progress for more than 1 day
                 warning_data = generate_health_warnings(
                     current_user["age_group"],
@@ -733,15 +961,37 @@ async def check_health_warnings(current_user=Depends(get_current_user)):
                     "severity": warning_data["severity"],
                     "age_specific_risks": warning_data["age_specific_risks"],
                     "created_at": datetime.utcnow(),
-                    "warning_image_url": warning_image_url
+                    "warning_image_url": warning_image_url,
+                    "related_to_progress": True
                 }
                 
+                warnings.append(HealthWarning(**warning_doc))
+            
+            # Add progress-based warnings
+            if completion_percentage < 25 and days_since_update > 3:
+                # Falling behind warning
+                warning_doc = {
+                    "warning_id": str(uuid.uuid4()),
+                    "user_id": current_user["user_id"],
+                    "challenge_id": progress["challenge_id"],
+                    "warning_type": "low_progress",
+                    "message": f"You're falling behind on your {challenge['name']} challenge.",
+                    "severity": "medium",
+                    "age_specific_risks": [
+                        "Reduced chance of completing the challenge",
+                        "Missing health benefits from regular activity",
+                        "Potential loss of momentum in your fitness journey"
+                    ],
+                    "created_at": datetime.utcnow(),
+                    "warning_image_url": None,
+                    "related_to_progress": True
+                }
                 warnings.append(HealthWarning(**warning_doc))
         
         return warnings
         
     except Exception as e:
-        logger.error(f"Check warnings error: {e}")
+        logger.error(f"Check warnings error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to check health warnings")
 
 @app.get("/api/challenges/my", response_model=List[ChallengeResponse])
@@ -779,7 +1029,7 @@ async def get_my_challenges(current_user=Depends(get_current_user)):
         return result
         
     except Exception as e:
-        logger.error(f"Get my challenges error: {e}")
+        logger.error(f"Get my challenges error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to fetch user challenges")
 
 @app.post("/api/generate-image", response_model=Dict[str, str])
@@ -802,10 +1052,10 @@ async def generate_image(request: ImageGenerationRequest):
             raise HTTPException(status_code=500, detail="Image generation failed")
         
     except Exception as e:
-        logger.error(f"Image generation error: {e}")
+        logger.error(f"Image generation error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Image generation failed")
 
-@app.get("/api/dashboard/{user_id}")
+@app.get("/api/dashboard")
 async def get_user_dashboard(current_user=Depends(get_current_user)):
     """Get comprehensive user dashboard data"""
     try:
@@ -851,9 +1101,45 @@ async def get_user_dashboard(current_user=Depends(get_current_user)):
         }
         
     except Exception as e:
-        logger.error(f"Dashboard error: {e}")
+        logger.error(f"Dashboard error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to fetch dashboard data")
+# Add this endpoint to delete challenges
+@app.delete("/api/challenges/{challenge_id}")
+async def delete_challenge(challenge_id: str, current_user=Depends(get_current_user)):
+    try:
+        # Verify the challenge exists and was created by this user
+        challenge = await database.challenges.find_one({
+            "challenge_id": challenge_id,
+            "created_by": current_user["user_id"]
+        })
+        
+        if not challenge:
+            raise HTTPException(status_code=404, detail="Challenge not found or not authorized")
+        
+        # Delete the challenge and related progress records
+        await asyncio.gather(
+            database.challenges.delete_one({"challenge_id": challenge_id}),
+            database.progress.delete_many({"challenge_id": challenge_id}),
+            database.daily_progress.delete_many({"challenge_id": challenge_id})
+        )
+        
+        return {"message": "Challenge deleted successfully"}
+        
+    except Exception as e:
+        logger.error(f"Delete challenge error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to delete challenge")
 
+# Add this endpoint to get age groups
+@app.get("/api/age-groups")
+async def get_age_groups():
+    return {
+        "age_groups": [
+            {"value": "kids", "label": "Kids (5-12)"},
+            {"value": "youth", "label": "Youth (13-17)"},
+            {"value": "adults", "label": "Adults (18-64)"},
+            {"value": "seniors", "label": "Seniors (65+)"}
+        ]
+    }
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8001)

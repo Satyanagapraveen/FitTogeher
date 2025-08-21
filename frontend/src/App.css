@@ -313,3 +313,31 @@ footer {
     display: none !important;
   }
 }
+
+/* Running animation */
+@keyframes run {
+  0% {
+    transform: translateX(-5px) scaleX(1);
+  }
+  25% {
+    transform: translateY(-2px) translateX(0) scaleX(1);
+  }
+  50% {
+    transform: translateX(5px) scaleX(1);
+  }
+  75% {
+    transform: translateY(2px) translateX(0) scaleX(1);
+  }
+  100% {
+    transform: translateX(-5px) scaleX(1);
+  }
+}
+
+.animate-run {
+  animation: run 0.6s infinite;
+}
+
+.running-animation {
+  display: inline-flex;
+  align-items: center;
+}
