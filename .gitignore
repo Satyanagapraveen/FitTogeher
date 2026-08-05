@@ -78,3 +78,8 @@ agenthub/agents/youtube/db
 
 # Mobile development
 android-sdk/ 
+
+.emergent
+emergent.yml
+.env
+backend/ .env
